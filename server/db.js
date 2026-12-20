@@ -166,6 +166,14 @@ function save() {
   firstRun = false;
 }
 
+// A batch can finish after its profile is no longer selected. The run object
+// is still shared with that profile's saved workspace, unless it was deleted
+// or replaced. Do not save it into the currently selected profile.
+function saveRun(run) {
+  if (load().currentRun === run) return save();
+  if (Object.values(loadRaw().profiles).some(workspace => workspace.currentRun === run)) persist();
+}
+
 // Store the uploaded CV file as-is inside the active profile's folder
 function saveCvOriginal(originalName, buffer) {
   const r = loadRaw();
@@ -300,7 +308,7 @@ function logActivity(text, type = 'info') {
 }
 
 module.exports = {
-  load, save, now, logActivity, isFirstRun, DATA_DIR, saveCvOriginal,
+  load, save, saveRun, now, logActivity, isFirstRun, DATA_DIR, saveCvOriginal,
   listProfiles, createProfile, switchProfile, deleteProfile, renameProfile,
   welcomeSettings, sendingMode, SETTINGS_DEFAULTS
 };

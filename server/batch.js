@@ -64,7 +64,22 @@ function applySendingMode() {
 
 // Step 1: fetch across multiple queries derived from the CV until the target
 // number of unapplied matches is on the board (or sources are exhausted).
-async function fetchBatch(target) {
+// A batch fetch already running (auto-search or a click) is joined, not
+// started again: a second one would only repeat the same searches.
+let fetchInFlight = null;
+function fetchBatch(target) {
+  const db = load();
+  if (fetchInFlight && fetchInFlight.db !== db) {
+    return Promise.reject(new Error('A search from another profile is still finishing. Try again shortly.'));
+  }
+  if (!fetchInFlight) {
+    const promise = fetchBatchNow(target).finally(() => { fetchInFlight = null; });
+    fetchInFlight = { db, promise };
+  }
+  return fetchInFlight.promise;
+}
+
+async function fetchBatchNow(target) {
   const db = load();
   if (!db.profile) throw new Error("We need your CV first — it's what every application is written from.");
   target = target || dailyTarget();
@@ -80,7 +95,8 @@ async function fetchBatch(target) {
       .filter(Boolean).map(q => String(q).trim())
   )];
 
-  runs.markBusy('fetching');
+  const run = runs.markBusy('fetching');
+  const activeSince = run.activeSince;
   const runStart = costs.beginRun();
   let added = 0, skipped = 0;
   const used = [];
@@ -105,6 +121,10 @@ async function fetchBatch(target) {
       used.push(q);
     } catch (err) {
       console.error(`batch fetch "${q}" failed:`, err.message);
+    }
+    if (load() !== db) {
+      if (run.activeOp === 'fetching' && run.activeSince === activeSince) runs.clearBusy(run);
+      throw new Error('The active profile changed. Start the search again.');
     }
   }
   const cost = costs.endRun(runStart);
@@ -279,11 +299,25 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
 
 // Auto mode: the whole cycle with no human review — but only for strong fits.
 // Weaker matches (below the auto threshold) stay on the board for the user.
-async function runAutoCycle(target) {
+let autoCycleInFlight = null;
+function runAutoCycle(target) {
+  const db = load();
+  if (autoCycleInFlight) {
+    if (autoCycleInFlight.db === db) return autoCycleInFlight.promise;
+    return Promise.reject(new Error('An automatic run from another profile is still finishing. Try again shortly.'));
+  }
+  const promise = runAutoCycleNow(db, target).finally(() => { autoCycleInFlight = null; });
+  autoCycleInFlight = { db, promise };
+  return promise;
+}
+
+async function runAutoCycleNow(db, target) {
   const floor = autoMinScore();
   runs.startRun('auto');
   const fetch = await fetchBatch(target);
+  if (load() !== db) throw new Error('The active profile changed. Start the automatic run again.');
   const generated = await generateAll({ minScore: floor }); // weak fits stay in Discovered
+  if (load() !== db) throw new Error('The active profile changed. Start the automatic run again.');
   const sendResult = await sendAll({ skipInsights: true, minScore: floor });
   const run = sendResult.run;
   logActivity(
