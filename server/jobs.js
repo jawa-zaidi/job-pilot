@@ -354,7 +354,7 @@ async function atsJobsCached() {
   return atsCache;
 }
 
-async function searchJobs(query, limit = 10) {
+async function searchJobs(query, limit = 10, { shouldStop = () => false } = {}) {
   const cfg = sourcesConfig();
   const prefs = jobPrefs();
   const jobs = [];
@@ -363,7 +363,7 @@ async function searchJobs(query, limit = 10) {
   let filtered = 0; // dropped for location/recency
 
   // Career pages first — the highest-quality source we have
-  if (cfg.ats) {
+  if (cfg.ats && !shouldStop()) {
     try {
       const { jobs: all, errors: atsErrors } = await atsJobsCached();
       for (const e of atsErrors) {
@@ -381,7 +381,7 @@ async function searchJobs(query, limit = 10) {
     }
   }
 
-  if (cfg.adzuna) {
+  if (cfg.adzuna && !shouldStop()) {
     try {
       const az = await adzuna.searchAdzuna(query, {
         limit: limit * 2,
@@ -398,7 +398,7 @@ async function searchJobs(query, limit = 10) {
     }
   }
 
-  if (cfg.remotive) {
+  if (cfg.remotive && !shouldStop()) {
     // Free boards. Remotive/RemoteOK are remote/English; Arbeitnow is EU/Germany-
     // heavy, so we only query it when the user actually targets Europe (else it
     // floods results with German-language jobs). Pull extra since we filter hard.
@@ -422,7 +422,7 @@ async function searchJobs(query, limit = 10) {
       }
     });
   }
-  if (cfg.linkedin && cfg.apifyToken) {
+  if (cfg.linkedin && cfg.apifyToken && !shouldStop()) {
     try {
       const li = await searchLinkedInApify(query, limit, cfg.apifyToken);
       try { require('./costs').recordSource('LinkedIn', li.length); } catch { /* best-effort */ }
@@ -441,7 +441,7 @@ async function searchJobs(query, limit = 10) {
       }
     }
   }
-  if (cfg.naukri && cfg.apifyToken) {
+  if (cfg.naukri && cfg.apifyToken && !shouldStop()) {
     try {
       const nk = await naukri.searchNaukri(query, { limit, location: prefs.locations[0] || '' });
       try { require('./costs').recordSource('Naukri', nk.length); } catch { /* best-effort */ }

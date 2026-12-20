@@ -475,13 +475,15 @@ function mockProfile(cvText) {
 
 // ---------- Job match scoring ----------
 
-async function scoreJobs(profile, jobs) {
+async function scoreJobs(profile, jobs, { shouldStop = () => false } = {}) {
+  if (shouldStop()) return {};
   // score in chunks — one giant call truncates and loses accuracy
   const CHUNK = 15;
   if (jobs.length > CHUNK) {
     const map = {};
     for (let i = 0; i < jobs.length; i += CHUNK) {
-      Object.assign(map, await scoreJobs(profile, jobs.slice(i, i + CHUNK)));
+      if (shouldStop()) break;
+      Object.assign(map, await scoreJobs(profile, jobs.slice(i, i + CHUNK), { shouldStop }));
     }
     return map;
   }

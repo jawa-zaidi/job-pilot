@@ -65,6 +65,7 @@ function applySendingMode() {
 // Step 1: fetch across multiple queries derived from the CV until the target
 // number of unapplied matches is on the board (or sources are exhausted).
 async function fetchBatch(target) {
+  const stopToken = runs.stopToken();
   const db = load();
   if (!db.profile) throw new Error("We need your CV first — it's what every application is written from.");
   target = target || dailyTarget();
@@ -91,14 +92,20 @@ async function fetchBatch(target) {
   // discovery (a target of 5 with 6 action cards used to fetch NOTHING).
   const pendingCount = () =>
     load().applications.filter(a => ['discovered', 'approved', 'ready'].includes(a.status)).length;
+  let stopped = false;
   for (const q of queries) {
+    if (runs.stoppedSince(stopToken)) { stopped = true; break; }
     const pending = pendingCount();
     if (pending >= target) break;
     // pull more per source the further we are from the target, but never add past it
     const remaining = target - pending;
     const limit = Math.min(25, Math.max(10, remaining));
     try {
-      const r = await discover(q, { activityLabel: 'Batch fetch', limit, maxAdd: remaining });
+      const r = await discover(q, {
+        activityLabel: 'Batch fetch', limit, maxAdd: remaining,
+        shouldStop: () => runs.stoppedSince(stopToken)
+      });
+      if (r.stopped) { stopped = true; break; }
       added += r.added;
       skipped += r.skipped;
       if (r.note) notes.add(r.note);
@@ -116,7 +123,9 @@ async function fetchBatch(target) {
   const discovered = load().applications.filter(a => a.status === 'discovered').length;
   // Never end a fetch with an unexplained zero — say what blocked it.
   let reason = '';
-  if (!used.length) {
+  if (stopped) {
+    logActivity(`Batch fetch stopped: ${added} new matches added across ${used.length} completed searches`, 'search');
+  } else if (!used.length) {
     const waiting = pendingCount();
     // The day's activity is rewritten for the Home feed by its exact shape —
     // leave this line's wording alone. What a person reads is `reason`, below.
@@ -129,7 +138,7 @@ async function fetchBatch(target) {
     logActivity(`Batch fetch done: ${added} new matches (${skipped} poor fits filtered) across ${used.length} searches · cost ${costs.fmt(cost.usd)}`, 'search');
   }
   save();
-  return { added, skipped, queries: used, discovered, target, cost, reason };
+  return { added, skipped, queries: used, discovered, target, cost, reason, stopped };
 }
 
 // Step 1b: approve everything still in "discovered" (user removes bad ones first)
@@ -148,13 +157,15 @@ function approveAll() {
 // (Discovered). Each draft passes a fact-check (no invented claims) before it
 // counts as ready. Jobs without a recruiter email land in "Your action".
 async function generateAll({ statuses = ['discovered', 'approved'], minScore = 0 } = {}) {
+  const stopToken = runs.stopToken();
   const db = load();
   const targets = db.applications.filter(a => statuses.includes(a.status) && (a.matchScore || 0) >= minScore);
   const heldBack = db.applications.filter(a => statuses.includes(a.status) && (a.matchScore || 0) < minScore).length;
   runs.markBusy('generating');
   const runStart = costs.beginRun();
-  let done = 0, failed = 0, manualQueued = 0, fixed = 0, lastError = '';
+  let done = 0, failed = 0, manualQueued = 0, fixed = 0, lastError = '', stopped = false;
   for (const a of targets) {
+    if (runs.stoppedSince(stopToken)) { stopped = true; break; }
     try {
       if (!a.tailored) {
         a.tailored = await llm.tailorApplication(db.profile, db.cvText || '', a);
@@ -190,10 +201,10 @@ async function generateAll({ statuses = ['discovered', 'approved'], minScore = 0
       // Wording read by the Home feed's rule for this line — change both together.
       `Batch generate: ${done} tailored CVs & emails ready${fixed ? ` (${fixed} corrected by fact-check)` : ''}` +
       `${manualQueued ? `, ${manualQueued} for you to send yourself (Your action column)` : ''}` +
-      `${failed ? `, ${failed} failed` : ''} · cost ${costs.fmt(cost.usd)}`, 'tailor');
+      `${failed ? `, ${failed} failed` : ''}${stopped ? ` · stopped by you, ${targets.length - done - failed} not written` : ''} · cost ${costs.fmt(cost.usd)}`, 'tailor');
   }
   save();
-  return { done, failed, manualQueued, fixed, heldBack, total: targets.length, cost, error: failed ? lastError : '' };
+  return { done, failed, manualQueued, fixed, heldBack, total: targets.length, cost, error: failed ? lastError : '', stopped };
 }
 
 // Step 3: send everything on the email path. Each job is re-checked against
@@ -227,8 +238,10 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
     a.status === 'ready' && a.tailored && a.recipientEmail && (a.matchScore || 0) < minScore).length;
   if (targets.length) runs.markBusy('sending');
   const paced = emailer.isConfigured(); // real sends → pace them; simulated → no delay
-  let sent = 0, simulated = 0, failed = 0, expired = 0;
+  let sent = 0, simulated = 0, failed = 0, expired = 0, stopped = false;
+  const stopToken = runs.stopToken();
   for (const a of targets) {
+    if (runs.stoppedSince(stopToken)) { stopped = true; break; }
     try {
       const alive = await verifyJobLive(a);
       if (!alive.live) {
@@ -266,7 +279,8 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
   runs.addToRun({ sent, simulated, expired });
   const run = runs.finishRun(); // a completed send closes the run and logs its true cost
   if (targets.length) {
-    logActivity(`Batch send: ${sent} emailed for real, ${simulated} simulated${expired ? `, ${expired} expired postings skipped` : ''}${failed ? `, ${failed} failed` : ''} — follow-ups scheduled (day 3, 5, 10)`, 'apply');
+    const left = targets.length - sent - simulated - expired - failed;
+    logActivity(`Batch send: ${sent} emailed for real, ${simulated} simulated${expired ? `, ${expired} expired postings skipped` : ''}${failed ? `, ${failed} failed` : ''} — follow-ups scheduled (day 3, 5, 10)${stopped ? ` · stopped by you, ${left} not sent` : ''}`, 'apply');
   }
   if (!skipInsights && (sent + simulated) > 0) {
     // lazy require avoids a circular import
@@ -274,7 +288,7 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
       .catch(err => console.error('insights hook failed:', err.message));
   }
   // sending itself is free (Gmail); run carries the AI/source cost
-  return { sent, simulated, failed, expired, heldBack, total: targets.length, run, cost: { usd: 0, ai: 0, source: 0 } };
+  return { sent, simulated, failed, expired, heldBack, total: targets.length, run, stopped, cost: { usd: 0, ai: 0, source: 0 } };
 }
 
 // Auto mode: the whole cycle with no human review — but only for strong fits.
@@ -282,19 +296,23 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
 async function runAutoCycle(target) {
   const floor = autoMinScore();
   runs.startRun('auto');
+  const stopToken = runs.stopToken();
   const fetch = await fetchBatch(target);
+  // Stop during any step ends the whole cycle, not just that step.
+  if (runs.stoppedSince(stopToken)) return { fetch, run: runs.finishRun(), stopped: true };
   const generated = await generateAll({ minScore: floor }); // weak fits stay in Discovered
+  if (runs.stoppedSince(stopToken)) return { fetch, generated, run: runs.finishRun(), stopped: true };
   const sendResult = await sendAll({ skipInsights: true, minScore: floor });
   const run = sendResult.run;
   logActivity(
-    `Auto cycle complete: ${fetch.added} found, ${generated.done} tailored, ${sendResult.sent + sendResult.simulated} emailed, ` +
+    `Auto cycle ${sendResult.stopped ? 'stopped' : 'complete'}: ${fetch.added} found, ${generated.done} tailored, ${sendResult.sent + sendResult.simulated} emailed, ` +
     `${sendResult.yoursToSend ? sendResult.waiting || 0 : generated.manualQueued || 0} waiting for you in "Your action"` +
     `${generated.heldBack ? `, ${generated.heldBack} below the ${floor}% auto threshold left for review` : ''} · ` +
     `cost ${costs.fmt(run ? run.costTotal : 0)}`, 'apply');
   // auto feedback: one report per automated run (when anything was sent)
   await require('./insights').afterAutoRun(sendResult.sent + sendResult.simulated)
     .catch(err => console.error('insights hook failed:', err.message));
-  return { fetch, generated, sendResult, run, cost: { usd: run ? run.costTotal : 0, ai: run ? run.costAI : 0, source: run ? run.costSource : 0 } };
+  return { fetch, generated, sendResult, run, stopped: !!sendResult.stopped, cost: { usd: run ? run.costTotal : 0, ai: run ? run.costAI : 0, source: run ? run.costSource : 0 } };
 }
 
 module.exports = {

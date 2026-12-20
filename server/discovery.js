@@ -31,14 +31,16 @@ function rankBoosts(job, preferredTitles = []) {
   return { bonus, boosts };
 }
 
-async function discover(query, { activityLabel = 'Job search', limit = 10, maxAdd = Infinity } = {}) {
+async function discover(query, { activityLabel = 'Job search', limit = 10, maxAdd = Infinity, shouldStop = () => false } = {}) {
   const db = load();
   if (!db.profile) throw new Error('Upload your CV first');
+  if (shouldStop()) return { stopped: true };
   // Default query priority: user's preferred title > CV-derived role > CV title
   const preferredTitle = require('./jobs').jobPrefs().titles[0];
   const q = (query || preferredTitle || db.profile.target_roles?.[0] || db.profile.title || 'software').trim();
 
-  const { jobs, source, filtered, note } = await searchJobs(q, limit);
+  const { jobs, source, filtered, note } = await searchJobs(q, limit, { shouldStop });
+  if (shouldStop()) return { stopped: true };
 
   // A silent zero is a dead end for the user — say WHY nothing came through.
   if (!jobs.length && note) {
@@ -76,7 +78,8 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
     if (!j.recipientEmail) j.recipientEmail = extractRecruiterEmail(j.description);
   }
 
-  const scores = fresh.length ? await llm.scoreJobs(db.profile, fresh) : {};
+  const scores = fresh.length ? await llm.scoreJobs(db.profile, fresh, { shouldStop }) : {};
+  if (shouldStop()) return { stopped: true };
 
   // strongest first (fit + bonuses), so a maxAdd cap keeps the best ones
   const preferredTitles = require('./jobs').jobPrefs().titles;
