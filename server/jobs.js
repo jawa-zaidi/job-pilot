@@ -144,6 +144,21 @@ function isRecent(job, maxAgeDays) {
   return age == null ? true : age <= maxAgeDays; // unknown date → keep (don't over-filter)
 }
 
+// Cities that go by more than one name. Job sites mix them freely ("Bangalore"
+// in your settings, "Bengaluru, Karnataka" on the listing), so a plain text
+// match silently threw those jobs away.
+const PLACE_ALIASES = [
+  ['bangalore', 'bengaluru'], ['bombay', 'mumbai'], ['gurgaon', 'gurugram'],
+  ['calcutta', 'kolkata'], ['madras', 'chennai'], ['delhi', 'new delhi', 'ncr'],
+  ['poona', 'pune'], ['trivandrum', 'thiruvananthapuram'], ['mysore', 'mysuru']
+];
+const CANONICAL_CITY = new Map(PLACE_ALIASES.flatMap(group => group.map(city => [city, group[0]])));
+const CITY_NAME = new RegExp(`\\b(?:${[...CANONICAL_CITY.keys()].sort((a, b) => b.length - a.length).join('|')})\\b`, 'g');
+
+function normalizeCityNames(place) {
+  return place.replace(CITY_NAME, city => CANONICAL_CITY.get(city));
+}
+
 // Does a job's location satisfy the user's preferred locations?
 function matchesLocation(job, prefs) {
   const loc = (job.location || '').toLowerCase();
@@ -157,10 +172,13 @@ function matchesLocation(job, prefs) {
   }
   const remoteish = remoteTagged || loc === '';
   if (prefs.remoteOk && remoteish) return true;
+  const normalizedLocation = normalizeCityNames(loc);
   return prefs.locations.some(l => {
     const p = l.toLowerCase();
     if (p === 'remote') return remoteish;
-    return loc.includes(p);
+    if (loc.includes(p)) return true;
+    const normalized = normalizeCityNames(p).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<!\\w)${normalized}(?!\\w)`).test(normalizedLocation);
   });
 }
 
@@ -489,4 +507,4 @@ async function searchJobs(query, limit = 10) {
   return { jobs: unique, source: used.join(' + '), filtered };
 }
 
-module.exports = { searchJobs, sourcesConfig, jobPrefs, canonicalKey, normCompany, extractRecruiterEmail, isJunkContact, clearAtsCache };
+module.exports = { searchJobs, sourcesConfig, jobPrefs, canonicalKey, normCompany, extractRecruiterEmail, isJunkContact, clearAtsCache, matchesLocation };
