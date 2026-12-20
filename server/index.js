@@ -12,7 +12,7 @@ const { load, save, now, logActivity, isFirstRun, DATA_DIR, saveCvOriginal,
         welcomeSettings, sendingMode } = require('./db');
 const llm = require('./llm');
 const email = require('./email');
-const { sourcesConfig, clearAtsCache } = require('./jobs');
+const { sourcesConfig, clearAtsCache, canonicalKey } = require('./jobs');
 const { discover, autoSearchTick, autoSearchConfig, startAutoSearch } = require('./discovery');
 const batch = require('./batch');
 const insights = require('./insights');
@@ -245,7 +245,11 @@ app.post('/api/insights/run', async (req, res) => {
 
 app.get('/api/applications', (req, res) => {
   const db = load();
-  res.json({ applications: db.applications, followUpDays: FOLLOW_UP_DAYS, now: now() });
+  const time = now();
+  const recentlySkipped = (db.skipped || [])
+    .filter(entry => entry.record && time < entry.at + UNDO_MS)
+    .map(({ id, at, record }) => ({ id, title: record.title, company: record.company, expiresAt: at + UNDO_MS }));
+  res.json({ applications: db.applications, recentlySkipped, followUpDays: FOLLOW_UP_DAYS, now: time });
 });
 
 app.patch('/api/applications/:id', (req, res) => {
@@ -334,11 +338,73 @@ app.get('/api/applications/:id/cv.pdf', async (req, res) => {
   }
 });
 
+// "Not interested" promises the job won't come back. Searches skip jobs
+// already on the board, so a deleted one used to be added again by the next
+// search. Keep a small note of it (no description, no CV) instead. The full
+// record is kept for 10 minutes only, so an accidental Skip can be undone;
+// after that only the small note stays.
+const UNDO_MS = 10 * 60 * 1000;
+function skipApplications(db, ids) {
+  const want = new Set(ids);
+  const gone = db.applications.filter(x => want.has(x.id));
+  const skipped = (db.skipped || []).map(s =>
+    s.record && now() - s.at > UNDO_MS ? { id: s.id, key: s.key, at: s.at } : s);
+  for (const g of gone) skipped.unshift({ id: g.id, key: g.key || canonicalKey(g), at: now(), record: g });
+  db.skipped = skipped.slice(0, 5000);
+  db.applications = db.applications.filter(x => !want.has(x.id));
+  return gone.length;
+}
+function restoreApplications(db, ids) {
+  let n = 0;
+  const cutoff = now() - UNDO_MS;
+  for (const id of ids) {
+    const i = (db.skipped || []).findIndex(s => s.id === id && s.record && s.at > cutoff);
+    if (i === -1) continue;
+    const [entry] = db.skipped.splice(i, 1);
+    if (!db.applications.some(a => a.id === entry.record.id)) db.applications.push(entry.record);
+    n++;
+  }
+  return n;
+}
+
 app.delete('/api/applications/:id', (req, res) => {
   const db = load();
-  db.applications = db.applications.filter(x => x.id !== req.params.id);
+  if (req.query.fromRow === 'true') {
+    const job = db.applications.find(a => a.id === req.params.id);
+    if (!job || job.appliedAt || !['discovered', 'approved'].includes(job.status)) {
+      return res.status(409).json({ error: 'This job changed since the list was loaded. Open it to see your options.' });
+    }
+  }
+  skipApplications(db, [req.params.id]);
   save();
   res.json({ ok: true });
+});
+
+// Recheck eligibility in case a job changed since the list was rendered.
+app.post('/api/applications/skip', (req, res) => {
+  const db = load();
+  const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(String);
+  const allowed = new Set(db.applications.filter(a =>
+    ['discovered', 'approved'].includes(a.status) && !a.appliedAt && !a.tailored && (a.matchScore || 0) < 55
+  ).map(a => a.id));
+  const n = skipApplications(db, ids.filter(id => allowed.has(id)));
+  if (n) logActivity(`Skipped ${n} job${n === 1 ? '' : 's'} you weren't interested in`, 'move');
+  save();
+  res.json({ ok: true, skipped: n });
+});
+
+// Undo a "Not interested" from the last 10 minutes: put the job back as it was.
+app.post('/api/applications/:id/restore', (req, res) => {
+  const db = load();
+  if (!restoreApplications(db, [req.params.id])) return res.status(404).json({ error: "That one can't be brought back any more." });
+  save();
+  res.json({ ok: true });
+});
+app.post('/api/applications/restore', (req, res) => {
+  const db = load();
+  const n = restoreApplications(db, (Array.isArray(req.body?.ids) ? req.body.ids : []).map(String));
+  save();
+  res.json({ ok: true, restored: n });
 });
 
 app.post('/api/applications/:id/tailor', async (req, res) => {
@@ -740,6 +806,7 @@ app.get('/api/health', (req, res) => {
 app.post('/api/demo/reset', (req, res) => {
   const db = load();
   db.profile = null; db.cvText = null; db.applications = [];
+  db.skipped = [];
   db.activity = []; db.reports = []; db.appliedSinceReport = 0;
   db.runs = []; db.currentRun = null;
   db.lastAutoSearchAt = null;
