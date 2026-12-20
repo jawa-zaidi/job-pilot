@@ -175,6 +175,20 @@ function toast(msg, isErr = false) {
   t._h = setTimeout(() => (t.className = 'toast'), 6000);
 }
 
+// A toast with one button in it (Undo), kept up a little longer.
+function toastAction(msg, label, onClick) {
+  const t = $('#toast');
+  t.textContent = msg + ' ';
+  const b = document.createElement('button');
+  b.className = 'toast-action';
+  b.textContent = label;
+  b.addEventListener('click', () => { t.className = 'toast'; onClick(); });
+  t.appendChild(b);
+  t.className = 'toast show has-action';
+  clearTimeout(t._h);
+  t._h = setTimeout(() => (t.className = 'toast'), 8000);
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -183,7 +197,11 @@ async function api(path, opts = {}) {
       ? JSON.stringify(opts.body) : opts.body
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -258,6 +276,7 @@ async function refresh() {
   // so one screen failing can never stop another screen seeing the data.
   JobPilot.data = {
     applications: state.applications,
+    recentlySkipped: appsData.recentlySkipped || [],
     stats,
     settings,
     profiles: profilesData.profiles,
@@ -592,6 +611,7 @@ function renderSideStatus(s) {
     { on: s.sources.ats, name: 'Career pages (ATS)', note: s.sources.ats ? 'live' : 'add companies' },
     { on: s.sources.remotive, name: 'Free boards ×3', note: s.sources.remotive ? 'live' : 'off' },
     { on: s.sources.adzuna, name: 'Adzuna', note: s.sources.adzuna ? 'live' : 'add API keys' },
+    { on: s.sources.jsearch, name: 'JSearch (Google Jobs)', note: s.sources.jsearch ? `live · ${s.jsearchUsedToday || 0}/${s.jsearchDailyLimit ?? 6} today` : 'add RapidAPI key' },
     { on: s.sources.linkedin && s.apifyTokenSet, name: 'LinkedIn (Apify)', note: s.sources.linkedin ? (s.apifyTokenSet ? 'live' : 'needs token') : 'off' },
     { on: s.sources.naukri && s.apifyTokenSet, name: 'Naukri (Apify)', note: s.sources.naukri ? (s.apifyTokenSet ? 'live' : 'needs token') : 'off' }
   ].map(x =>
@@ -787,8 +807,15 @@ function initialsOf(name) {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
+// The server's keyword guess (see ROUGH_GUESS in llm.js), not a real score.
+function isUnscored(a) {
+  return (a.matchReasons || []).some(r => r.startsWith('Not checked by the AI'));
+}
+
 // The match score never reaches a human. It becomes three words.
 function fitWords(a) {
+  // Found while the writer was off: we don't know the fit, so don't claim one.
+  if (isUnscored(a)) return { word: 'not scored yet', badge: '', card: '', why: ' jp-why--plain' };
   const s = a.matchScore || 0;
   if (s >= 75) return { word: 'strong fit', badge: ' jp-badge--good', card: ' jp-card--good', why: '' };
   if (s >= 55) return { word: 'good fit', badge: ' jp-badge--warn', card: ' jp-card--warn', why: ' jp-why--warn' };
@@ -841,7 +868,7 @@ function jobStateWords(a) {
     case 'interview':  return 'they want to meet you';
     case 'offer':      return 'they offered you the job';
     case 'rejected':   return 'they said no';
-    case 'closed':     return a.appliedAt ? `no reply after ${spanWords(a.appliedAt)}` : 'closed';
+    case 'closed':     return a.closedReason ? 'advert closed' : (a.appliedAt ? `no reply after ${spanWords(a.appliedAt)}` : 'closed');
     default:           return '';
   }
 }
@@ -881,13 +908,53 @@ function bucketise(apps) {
     const i = COLUMNS.findIndex(c => c.statuses.includes(a.status));
     cols[i === -1 ? WAITING_BUCKET : i].rows.push(a);
   }
+  // Jobs we couldn't confirm are open go below the ones we could (stable
+  // sort, so the order within each half stays as it was).
+  for (const c of cols) c.rows.sort((x, y) => isUnconfirmed(x) - isUnconfirmed(y));
   return cols;
+}
+
+// Not applied yet, and the last look at the advert couldn't tell if it is
+// open (a login wall, or a page built in the browser like Naukri's).
+function isUnconfirmed(a) {
+  return ['discovered', 'approved', 'ready', 'action'].includes(a.status) && !a.appliedAt
+    && !!a.openCheck && a.openCheck.verdict === 'unknown';
+}
+
+// ---------- Applied / Not applied tabs ----------
+
+const JOB_TABS = [
+  { id: 'todo', label: 'Not applied', waitingLabel: 'Not applied yet',
+    empty: "You've applied to everything on your list. Find more jobs from Home." },
+  { id: 'applied', label: 'Applied', waitingLabel: 'Waiting to hear back',
+    empty: "Nothing here yet. Jobs move here once you've applied." }
+];
+let jobsTab = localStorage.getItem('jp_jobs_tab') === 'applied' ? 'applied' : 'todo';
+
+// The sent date decides it. A company that has answered counts too, in case
+// that job was moved along without a sent date.
+function jobTabOf(a) {
+  return a.appliedAt || ['replied', 'interview', 'offer', 'rejected'].includes(a.status) ? 'applied' : 'todo';
+}
+
+// The numbers leave out Closed, so they say how many are still in play.
+function jobTabsHtml(apps) {
+  const open = apps.filter(a => !['closed', 'rejected'].includes(a.status));
+  return `<div class="jp-chips" role="group" aria-label="Which jobs to show" style="margin-bottom:22px">${JOB_TABS.map(t =>
+    `<button class="jp-chip${t.id === jobsTab ? ' is-on' : ''}" data-jobs-tab="${t.id}" aria-pressed="${t.id === jobsTab}">${t.label} (${open.filter(a => jobTabOf(a) === t.id).length})</button>`).join('')}</div>`;
+}
+
+function showJobsTab(id) {
+  jobsTab = id;
+  localStorage.setItem('jp_jobs_tab', id);
+  renderJobsScreen();
+  document.querySelector(`#mount-jobs [data-jobs-tab="${id}"]`)?.focus(); // the render replaced the button
 }
 
 function bucketNote(col, n) {
   const jobs = `${n} job${n === 1 ? '' : 's'}`;
   if (col.id === 'needsyou') return `${jobs} · about ${Math.max(2, Math.round(n * 1.5))} minutes`;
-  if (col.id === 'waiting') return `${jobs} · nothing for you to do`;
+  if (col.id === 'waiting') return jobsTab === 'applied' ? `${jobs} · nothing for you to do` : `${jobs} · open one to apply`;
   return jobs;
 }
 
@@ -901,10 +968,17 @@ function jobRowHtml(a) {
       <span class="jp-avatar jp-avatar--sm">${esc(initialsOf(a.company))}</span>
       <div class="jp-row-main">
         <div class="jp-row-title jp-row-title--light">${esc(a.title)}</div>
-        <div class="jp-row-sub jp-row-sub--sm">${esc(where)}</div>
+        <div class="jp-row-sub jp-row-sub--sm">${esc(where)}${isUnconfirmed(a)
+    ? ` <span class="jp-badge jp-badge--warn jp-badge--xs" title="${esc(a.openCheck.reason || '')}">Couldn't confirm it's open — check the link before applying</span>` : ''}</div>
       </div>
       <span class="jp-row-meta">${esc(jobStateWords(a))}</span>
       <span class="jp-badge${fit.badge}">${fit.word}</span>
+      ${!['closed', 'rejected'].includes(a.status)
+    ? `<button class="jp-row-skip" data-expire-job="${esc(a.id)}" title="The job site says this advert is closed: move it to Closed">Expired</button>`
+    : ''}
+      ${['discovered', 'approved'].includes(a.status)
+    ? `<button class="jp-row-skip" data-skip-job="${esc(a.id)}" title="Not interested: take it off your list">Skip</button>`
+    : ''}
     </div>`;
 }
 
@@ -924,7 +998,7 @@ function jobsSkeletonHtml() {
     </div>`;
 }
 
-function jobsEmptyHtml() {
+function jobsEmptyHtml(recentlySkipped) {
   return `
     <div class="jp-page">
       <h1 class="jp-title">My jobs</h1>
@@ -937,12 +1011,28 @@ function jobsEmptyHtml() {
         <button class="jp-btn jp-btn--primary" id="jobsFindFirst">Find my first jobs</button>
         <p class="jp-note jp-note--center" style="margin-top:16px">Nothing goes to a company until you say so.</p>
       </div>
+      ${recentlySkipped}
     </div>`;
+}
+
+function recentlySkippedHtml(entries) {
+  const recent = entries.filter(entry => entry.expiresAt > Date.now());
+  if (!recent.length) return '';
+  return `
+    <details id="recentlySkipped" class="jp-card" style="margin-top:16px">
+      <summary>Recently skipped (${recent.length})</summary>
+      <p class="jp-note">Restore jobs within 10 minutes of skipping them.</p>
+      ${recent.map(job => `<div class="jp-row-flex">
+        <span>${esc(job.title)} at ${esc(job.company)}</span>
+        <button class="jp-btn jp-btn--secondary jp-btn--xs jp-spacer" data-restore-job="${esc(job.id)}">Undo</button>
+      </div>`).join('')}
+    </details>`;
 }
 
 function jobsScreenHtml(data) {
   const apps = data.applications || [];
-  if (!apps.length) return jobsEmptyHtml();
+  const recentlySkipped = recentlySkippedHtml(data.recentlySkipped || []);
+  if (!apps.length) return jobsEmptyHtml(recentlySkipped);
 
   const sent = data.stats ? data.stats.applied : 0;
   const sentLine = sent ? ` ${sent} sent so far.` : ' Nothing sent yet.';
@@ -950,20 +1040,26 @@ function jobsScreenHtml(data) {
     ? '<div class="jp-loading" style="margin-bottom:18px"><span class="jp-dot jp-dot--live"></span> Looking for more jobs for you right now…</div>'
     : '';
 
-  const groups = bucketise(apps).filter(col => col.rows.length).map(col => {
+  const tab = JOB_TABS.find(t => t.id === jobsTab);
+  const unscored = apps.filter(isRescorable).length;
+  const groups = bucketise(apps.filter(a => jobTabOf(a) === tab.id)).filter(col => col.rows.length).map(col => {
     // The old board's bulk "✓ all applied" lives on the group it belongs to.
     // Say "sent" when the person is the one emailing them, "applied" when the
     // company only takes applications on its own form.
     const allByEmail = col.rows.every(a => a.recipientEmail) && sendsHerself(data);
+    // Weak fits you haven't applied to: one button clears them all.
+    const weak = col.rows.filter(isSkippableWeak);
     const bulk = col.id === 'needsyou' && col.rows.length > 1
       ? `<button class="jp-btn jp-btn--secondary jp-btn--xs jp-spacer" id="jobsAllApplied">${allByEmail
         ? "I've sent all of these" : "I've applied to all of these"}</button>`
-      : '';
+      : weak.length > 1
+        ? `<button class="jp-btn jp-btn--secondary jp-btn--xs jp-spacer" data-skip-weak="${esc(col.id)}">Skip all ${weak.length} weak fits</button>`
+        : '';
     return `
       <div style="margin-bottom:26px">
         <div class="jp-row-flex" style="gap:10px;margin-bottom:10px">
           <span class="jp-dot ${col.dot}"></span>
-          <h2 class="jp-h-sans">${col.label}</h2>
+          <h2 class="jp-h-sans">${col.id === 'waiting' ? tab.waitingLabel : col.label}</h2>
           <span class="jp-muted" style="font-size:15px">${bucketNote(col, col.rows.length)}</span>
           ${bulk}
         </div>
@@ -978,7 +1074,17 @@ function jobsScreenHtml(data) {
       <h1 class="jp-title">My jobs</h1>
       <p class="jp-lede" style="margin:6px 0 26px">Everything JobPilot has found for you, in plain English.${sentLine}</p>
       ${running}
-      ${groups}
+      ${jobTabsHtml(apps)}
+      ${tab.id === 'todo' ? `<div class="jp-row-flex" style="margin:-8px 0 18px">
+        <span class="jp-note">Adverts close all the time. We check before writing anything, and you can check now.</span>
+        <button class="jp-btn jp-btn--quiet jp-btn--xs jp-spacer" id="jobsRecheck">Check which are still open</button>
+      </div>${unscored ? `<div class="jp-row-flex" style="margin:-8px 0 18px">
+        <span class="jp-note">${unscored} job${unscored === 1 ? ' was' : 's were'} found while the writer was off, so we don't know how well ${unscored === 1 ? 'it fits' : 'they fit'} you.</span>
+        <button class="jp-btn jp-btn--secondary jp-btn--xs jp-spacer" id="jobsRescore"${rescoring ? ' disabled' : ''}>${rescoring
+    ? `<span class="jp-spinner"></span>${rescoring}` : `Score ${unscored === 1 ? 'it' : `all ${unscored}`} now`}</button>
+      </div>` : ''}` : ''}
+      ${groups || `<p class="jp-lede" style="margin-bottom:26px">${tab.empty}</p>`}
+      ${tab.id === 'todo' ? recentlySkipped : ''}
       <p class="jp-note jp-note--center">Open any job to read what we wrote, or to tell us what happened.</p>
     </div>`;
 }
@@ -991,9 +1097,66 @@ function renderJobsScreen() {
   const html = JobPilot.data ? jobsScreenHtml(JobPilot.data) : jobsSkeletonHtml();
   if (html === jobsHtmlShowing) return;
   jobsHtmlShowing = html;
+  const recentOpen = mount.querySelector('#recentlySkipped')?.open;
   mount.innerHTML = html;
+  const recent = mount.querySelector('#recentlySkipped');
+  if (recent && recentOpen) recent.open = true;
   mount.querySelector('#jobsFindFirst')?.addEventListener('click', e => findJobsNow(e.currentTarget));
   mount.querySelector('#jobsAllApplied')?.addEventListener('click', markAllApplied);
+  mount.querySelectorAll('[data-jobs-tab]').forEach(b => b.addEventListener('click', () => showJobsTab(b.dataset.jobsTab)));
+  mount.querySelector('#jobsRescore')?.addEventListener('click', rescoreJobsNow);
+  mount.querySelector('#jobsRecheck')?.addEventListener('click', e => recheckJobsNow(e.currentTarget));
+}
+
+// Re-read every saved job you haven't applied to, and move closed ones out.
+async function recheckJobsNow(btn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="jp-spinner"></span>Checking…';
+  try {
+    const r = await api('/api/jobs/recheck', { method: 'POST' });
+    // Say plainly how many we couldn't check: those are not "open".
+    const unsure = r.unsure
+      ? ` We couldn't confirm ${r.unsure} (the site wouldn't show us the advert); they're marked — check those links yourself.`
+      : '';
+    if (!r.closed.length) {
+      toast(`${r.checked - (r.unsure || 0)} of ${r.checked} are confirmed open.${unsure}`);
+    } else {
+      const names = r.closed.slice(0, 3).map(c => `${c.title} at ${c.company}`).join('; ');
+      toast(`${r.closed.length} of ${r.checked} had closed and moved to Closed: ${names}${r.closed.length > 3 ? '; and more' : ''}.${unsure}`);
+    }
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+  btn.disabled = false;
+  btn.textContent = label;
+}
+
+function isRescorable(a) {
+  return ['discovered', 'approved', 'ready', 'action'].includes(a.status) && !a.appliedAt && isUnscored(a);
+}
+
+// Real scores for the jobs that only got a keyword guess, a few at a time so
+// the button can count along. Stops at the first group that gets nowhere: the
+// writer is probably signed out or out of allowance.
+let rescoring = ''; // the button's progress words while it runs
+async function rescoreJobsNow() {
+  if (rescoring) return;
+  const ids = state.applications.filter(isRescorable).map(a => a.id);
+  let scored = 0, problem = '';
+  try {
+    for (let i = 0; i < ids.length && !problem; i += 5) {
+      rescoring = `Scoring… ${i} of ${ids.length}`;
+      renderJobsScreen();
+      const r = await api('/api/jobs/rescore', { method: 'POST', body: { ids: ids.slice(i, i + 5) } });
+      scored += r.scored;
+      if (!r.scored && r.failed) problem = "The writer didn't answer. Check it's connected in Settings, then try again.";
+      await refresh();
+    }
+  } catch (err) { problem = err.message; }
+  rescoring = '';
+  renderJobsScreen();
+  const done = scored ? `${scored} job${scored === 1 ? '' : 's'} scored, best fits first.` : '';
+  if (problem || done) toast([done, problem].filter(Boolean).join(' '), !!problem);
 }
 
 // The empty state's one button — the same endpoint the big Find button uses.
@@ -1030,13 +1193,97 @@ async function markAllApplied() {
   } catch (err) { toast(err.message, true); }
 }
 
+// A weak fit (under 55, scored by the writer) you haven't applied to or had written: safe to clear in bulk.
+function isSkippableWeak(a) {
+  return ['discovered', 'approved'].includes(a.status) && !a.appliedAt && !a.tailored && !isUnscored(a) && (a.matchScore || 0) < 55;
+}
+
+// "Skip all N weak fits": one question (it is many at once), then Undo for all.
+async function skipAllWeak(groupId) {
+  const apps = JobPilot.data?.applications || state.applications;
+  const weak = bucketise(apps).find(group => group.id === groupId)?.rows.filter(isSkippableWeak) || [];
+  if (weak.length < 2) return;
+  if (!confirm(`Skip all ${weak.length} weak fits?
+
+They come off your list and later searches won't bring them back. You can undo this for 10 minutes.`)) return;
+  try {
+    const ids = weak.map(a => a.id);
+    const r = await api('/api/applications/skip', { method: 'POST', body: { ids } });
+    if (!r.skipped) { await refresh(); return toast('Those jobs are no longer eligible to skip.'); }
+    toastAction(`Skipped ${r.skipped} weak fit${r.skipped === 1 ? '' : 's'}. They won't come back.`, 'Undo', async () => {
+      try {
+        const back = await api('/api/applications/restore', { method: 'POST', body: { ids } });
+        toast(`${back.restored} back on your list`);
+        refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+    refresh();
+  } catch (err) { toast(err.message, true); }
+}
+
+// Skip, right on the row: one click, no questions, with Undo in the toast.
+// For the ones you can tell from the title alone aren't for you.
+async function skipFromRow(id) {
+  const a = state.applications.find(x => x.id === id);
+  if (!a) return;
+  try {
+    const endpoint = `/api/applications/${encodeURIComponent(id)}`;
+    await api(`${endpoint}?fromRow=true`, { method: 'DELETE' });
+    state.applications = state.applications.filter(x => x.id !== id);
+    // Gone from the list at once; the refresh below brings the counts up to date.
+    document.querySelector(`#mount-jobs [data-job="${CSS.escape(id)}"]`)?.remove();
+    toastAction(`Skipped ${a.title} at ${a.company}. It won't come back.`, 'Undo', () => restoreSkippedJob(id));
+    refresh();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function restoreSkippedJob(id) {
+  try {
+    await api(`/api/applications/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+    toast('Back on your list');
+  } catch (err) { toast(err.message, true); }
+  await refresh().catch(err => toast(err.message, true));
+}
+
+// "Expired": the job site says the advert is closed, but our check couldn't
+// see it (login walls). One click, Undo in the toast; ask first only if you
+// already applied, since that one is being chased.
+async function markExpired(id, { fromDrawer = false } = {}) {
+  const a = state.applications.find(x => x.id === id);
+  if (!a || ['closed', 'rejected'].includes(a.status)) return;
+  if (a.appliedAt && !confirm(`You've already applied for ${a.title} at ${a.company}.
+
+Mark the advert as expired anyway? It moves to Closed and we stop chasing it.`)) return;
+  try {
+    await api(`/api/applications/${encodeURIComponent(id)}/expired`, { method: 'POST' });
+    if (fromDrawer) closeDrawer();
+    toastAction(`${a.title} at ${a.company} moved to Closed (advert expired).`, 'Undo', async () => {
+      try {
+        await api(`/api/applications/${encodeURIComponent(id)}/expired/undo`, { method: 'POST' });
+        toast('Back where it was');
+        refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+    refresh();
+  } catch (err) { toast(err.message, true); }
+}
+
 // A row opens the panel. Delegated, so a re-render never loses the handler.
 document.addEventListener('click', e => {
+  const restore = e.target.closest('#mount-jobs [data-restore-job]');
+  if (restore) { restoreSkippedJob(restore.dataset.restoreJob); return; }
+  const skipWeak = e.target.closest('#mount-jobs [data-skip-weak]');
+  if (skipWeak) { skipAllWeak(skipWeak.dataset.skipWeak); return; }
+  const expire = e.target.closest('#mount-jobs [data-expire-job]');
+  if (expire) { markExpired(expire.dataset.expireJob); return; }
+  const skip = e.target.closest('#mount-jobs [data-skip-job]');
+  if (skip) { skipFromRow(skip.dataset.skipJob); return; }
   const row = e.target.closest('#mount-jobs [data-job]');
   if (row) openDrawer(row.dataset.job);
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter' && e.key !== ' ') return;
+  if (e.target.closest && e.target.closest('[data-skip-job], [data-expire-job]')) return; // the button handles itself
   const row = e.target.closest && e.target.closest('#mount-jobs [data-job]');
   if (!row) return;
   e.preventDefault();
@@ -1065,6 +1312,26 @@ function openDrawer(id) {
   if (box) box.scrollTop = 0;
   document.body.style.overflow = 'hidden'; // the page behind must not scroll
   $('#jobPanelClose')?.focus();
+  checkWhenOpened(a);
+}
+
+// You're about to apply: take a fresh look at the advert (the server does it
+// at most every 30 minutes). Closed → it moves to Closed and we say so.
+async function checkWhenOpened(a) {
+  if (!['discovered', 'approved', 'ready', 'action'].includes(a.status) || a.appliedAt) return;
+  try {
+    const before = a.openCheck && a.openCheck.verdict;
+    const r = await api(`/api/applications/${encodeURIComponent(a.id)}/check`, { method: 'POST' });
+    const b = r.application;
+    if (!b) return;
+    if (b.status === 'closed') {
+      toast(`${b.title} at ${b.company} has closed — ${b.closedReason || 'the advert is gone'}. Moved to Closed.`, true);
+      if (state.openId === b.id) closeDrawer();
+      refresh();
+    } else if ((b.openCheck && b.openCheck.verdict) !== before) {
+      refresh();
+    }
+  } catch { /* the check is a bonus; never get in the way */ }
 }
 
 function closeDrawer() {
@@ -1273,7 +1540,19 @@ function nextStepsHtml(a) {
     <div class="jp-list jp-list--ruled jp-list--flat">${rows.join('')}</div>`;
 }
 
+// Only offer what makes sense for this job: no "I already applied" once you
+// have, and no "They said no" once it is over.
+function updateSkipMenu(a) {
+  const menu = $('#jobSkip');
+  if (!menu) return;
+  menu.open = false;
+  $('#jobSkipApplied')?.classList.toggle('jp-hidden', !!a.appliedAt);
+  $('#jobSkipRejected')?.classList.toggle('jp-hidden', ['rejected', 'closed'].includes(a.status));
+  $('#jobSkipExpired')?.classList.toggle('jp-hidden', ['rejected', 'closed'].includes(a.status));
+}
+
 function renderDrawer(a) {
+  updateSkipMenu(a);
   const t = a.tailored;
   const where = [a.company, a.location, sourceWords(a.source)].filter(Boolean).join(' · ');
 
@@ -1318,6 +1597,8 @@ function renderDrawer(a) {
     <h1 class="jp-h2">${esc(a.title)}</h1>
     <p class="jp-lede" style="font-size:17px;margin:6px 0 20px">${esc(where)}${a.url
       ? ` · <a href="${esc(a.url)}" target="_blank" rel="noopener">read the advert →</a>` : ''}</p>
+    ${isUnconfirmed(a) ? `<p class="jp-note jp-unconfirmed-note">⚠ Couldn't confirm it's open — check the link before applying.
+      (${esc(a.openCheck.reason || 'we could not read the advert')}.) If it says closed, use Skip → Advert expired.</p>` : ''}
     ${contact}
     ${whyFitHtml(a)}
     ${check}
@@ -1356,6 +1637,9 @@ function renderDrawer(a) {
 
   // A background refresh must not wipe the sentence somebody is typing.
   if (html === panelHtmlShowing) return;
+  // An address half typed: leave the panel alone. Saving it refreshes anyway.
+  const to = $('#jobRecipient');
+  if (to && to === document.activeElement && to.value !== to.defaultValue) return;
   const draft = $('#jobFixInput') ? $('#jobFixInput').value : '';
   panelHtmlShowing = html;
   body.innerHTML = html;
@@ -1386,7 +1670,10 @@ function bindPanel(a) {
       await api(`/api/applications/${a.id}/tailor`, { method: 'POST' });
       toast('Written — have a read below and change anything you like');
       await refresh();
-    } catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = label; }
+    } catch (err) {
+      toast(err.message, true); btn.disabled = false; btn.textContent = label;
+      if (err.status === 409) refresh(); // it closed: show it under Closed
+    }
   });
 
   async function runFix() {
@@ -1487,10 +1774,55 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && state.openId) { e.preventDefault(); closeDrawer(); }
 });
 
-// "Not interested" — drop the job altogether. The old drawer's Remove.
+// Skip → "I already applied": you applied on your own, outside JobPilot.
+$('#jobSkipApplied')?.addEventListener('click', async () => {
+  const a = state.applications.find(x => x.id === state.openId);
+  if (!a) return;
+  $('#jobSkip').open = false;
+  if (!confirm(`Have you already applied for ${a.title} at ${a.company}?
+
+We'll start tracking it and remind you to chase them up.`)) return;
+  try {
+    await api(`/api/applications/${a.id}`, { method: 'PATCH', body: { manualApplied: true } });
+    toast("Got it — we're tracking this one now");
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+});
+
+// Skip → "They said no": works before you applied too (a recruiter call, an
+// email elsewhere). It stays under Closed, so it never comes back.
+$('#jobSkipRejected')?.addEventListener('click', async () => {
+  const a = state.applications.find(x => x.id === state.openId);
+  if (!a) return;
+  $('#jobSkip').open = false;
+  if (!confirm(`Did ${a.company} turn you down for this one?
+
+We'll stop chasing it and keep it under Closed.`)) return;
+  try {
+    await api(`/api/applications/${a.id}`, { method: 'PATCH', body: { status: 'rejected' } });
+    toast("Sorry to hear it — we've stopped chasing this one");
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+});
+
+// Skip → "Advert expired": same as the row's Expired button.
+$('#jobSkipExpired')?.addEventListener('click', () => {
+  $('#jobSkip').open = false;
+  if (state.openId) markExpired(state.openId, { fromDrawer: true });
+});
+
+// Close the Skip menu on a click anywhere else.
+document.addEventListener('click', e => {
+  const menu = $('#jobSkip');
+  if (menu?.open && !menu.contains(e.target)) menu.open = false;
+});
+
+// Skip → "Not interested": drop the job altogether. The server keeps a small
+// note of it so later searches don't add it again.
 $('#jobPanelDrop')?.addEventListener('click', async () => {
   const a = state.applications.find(x => x.id === state.openId);
   if (!a) return;
+  $('#jobSkip').open = false;
   if (!confirm(`Take ${a.title} at ${a.company} off your list?\n\n`
     + (a.appliedAt
       ? 'You have already applied to this one, so its history goes too.'
@@ -2029,6 +2361,28 @@ function setBoardsBody(s) {
       <span class="jp-field-help">Two letters — in, gb, us, de. This one only affects Adzuna; the places you
         chose still decide what you actually see.</span>
     </label>
+    <p class="jp-note jp-adv-para">JSearch reads Google's job search, which collects LinkedIn, Indeed, Naukri,
+      Glassdoor and company career pages, through a proper paid API instead of scraping those sites. It has a
+      free plan: make an account at <a href="https://rapidapi.com/letscrape-6bRBa3QguO5/api/jsearch" target="_blank"
+      rel="noopener">rapidapi.com</a>, subscribe to JSearch's free plan, and copy your <b>X-RapidAPI-Key</b>.
+      Each search uses one request from that plan, so JobPilot stops for the day at the limit below.</p>
+    <label class="jp-field">
+      <span class="jp-field-label">JSearch key (RapidAPI)</span>
+      <input class="jp-input jp-input--sm" type="password" id="setJsearchKey" autocomplete="off"
+        placeholder="${s.jsearchKeySet ? 'already saved — paste a new one to replace it' : 'your X-RapidAPI-Key'}">
+    </label>
+    <label class="jp-field">
+      <span class="jp-field-label">JSearch country</span>
+      <input class="jp-input jp-input--sm jp-inline-num" id="setJsearchCountry" maxlength="2"
+        value="${esc(s.jsearchCountry || 'in')}" placeholder="in">
+    </label>
+    <label class="jp-field">
+      <span class="jp-field-label">JSearch searches per day, at most</span>
+      <input class="jp-input jp-input--sm jp-inline-num" id="setJsearchDailyLimit" inputmode="numeric"
+        value="${esc(String(s.jsearchDailyLimit ?? 6))}" placeholder="6">
+      <span class="jp-field-help">Used today: ${esc(String(s.jsearchUsedToday || 0))}. About 6 a day keeps a
+        200-a-month free plan going all month.</span>
+    </label>
     ${setSaveRowHtml('boards')}`;
 }
 
@@ -2163,10 +2517,11 @@ function setAdvRows(s) {
   if (src.linkedin) on.push('LinkedIn');
   if (src.naukri) on.push('Naukri');
   if (src.adzuna) on.push('Adzuna');
+  if (src.jsearch) on.push('JSearch');
   const written = [s.promptFind, s.promptCV, s.promptEmail].filter(x => (x || '').trim()).length;
   const rows = [
     { id: 'boards', title: 'Extra job boards',
-      sub: 'LinkedIn, Naukri and Adzuna. They need an account and a code from them.',
+      sub: 'LinkedIn, Naukri, Adzuna and JSearch (Google Jobs). They need an account and a code from them.',
       state: on.length ? on.join(', ') : 'none on', body: () => setBoardsBody(s) },
     { id: 'prompts', title: 'Your own instructions to the writer',
       sub: 'Rules like "no agency jobs" or "keep messages short".',
@@ -2315,7 +2670,10 @@ function setBodyFor(kind, s) {
     apifyToken: setVal('setApifyToken'),
     adzunaAppId: setVal('setAdzunaAppId'),
     adzunaAppKey: setVal('setAdzunaAppKey'),
-    adzunaCountry: setVal('setAdzunaCountry')
+    adzunaCountry: setVal('setAdzunaCountry'),
+    jsearchKey: setVal('setJsearchKey'),
+    jsearchCountry: setVal('setJsearchCountry'),
+    jsearchDailyLimit: setVal('setJsearchDailyLimit')
   };
   if (kind === 'prompts') return {
     promptFind: setVal('setPromptFind'), promptCV: setVal('setPromptCV'), promptEmail: setVal('setPromptEmail')

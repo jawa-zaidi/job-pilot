@@ -16,8 +16,8 @@ const llm = require('./llm');
 const emailer = require('./email');
 const costs = require('./costs');
 const runs = require('./runs');
-const { discover } = require('./discovery');
-const { verifyJobLive } = require('./verify');
+const { discover, rankBoosts } = require('./discovery');
+const { verifyJobLive, filterOpenJobs } = require('./verify');
 const { cvToPdfBuffer, cvFileName } = require('./pdf');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -64,10 +64,28 @@ function applySendingMode() {
 
 // Step 1: fetch across multiple queries derived from the CV until the target
 // number of unapplied matches is on the board (or sources are exhausted).
-async function fetchBatch(target) {
+// A batch fetch already running (auto-search or a click) is joined, not
+// started again: a second one would only repeat the same searches.
+let fetchInFlight = null;
+function fetchBatch(target) {
+  const db = load();
+  if (fetchInFlight && fetchInFlight.db !== db) {
+    return Promise.reject(new Error('A search from another profile is still finishing. Try again shortly.'));
+  }
+  if (!fetchInFlight) {
+    const promise = fetchBatchNow(target).finally(() => { fetchInFlight = null; });
+    fetchInFlight = { db, promise };
+  }
+  return fetchInFlight.promise;
+}
+
+async function fetchBatchNow(target) {
   const db = load();
   if (!db.profile) throw new Error("We need your CV first — it's what every application is written from.");
   target = target || dailyTarget();
+  // Jobs already on the list can close after they were found: move those to
+  // Closed first (it also frees their places towards the target).
+  await recheckSavedJobs().catch(err => console.error('re-check failed:', err.message));
   runs.beginIfNeeded('manual'); // joins the auto run when one is already open
 
   const p = db.profile;
@@ -80,7 +98,8 @@ async function fetchBatch(target) {
       .filter(Boolean).map(q => String(q).trim())
   )];
 
-  runs.markBusy('fetching');
+  const run = runs.markBusy('fetching');
+  const activeSince = run.activeSince;
   const runStart = costs.beginRun();
   let added = 0, skipped = 0;
   const used = [];
@@ -105,6 +124,10 @@ async function fetchBatch(target) {
       used.push(q);
     } catch (err) {
       console.error(`batch fetch "${q}" failed:`, err.message);
+    }
+    if (load() !== db) {
+      if (run.activeOp === 'fetching' && run.activeSince === activeSince) runs.clearBusy(run);
+      throw new Error('The active profile changed. Start the search again.');
     }
   }
   const cost = costs.endRun(runStart);
@@ -148,13 +171,18 @@ function approveAll() {
 // (Discovered). Each draft passes a fact-check (no invented claims) before it
 // counts as ready. Jobs without a recruiter email land in "Your action".
 async function generateAll({ statuses = ['discovered', 'approved'], minScore = 0 } = {}) {
+  // Never write a CV for an advert that has closed since it was found.
+  await recheckSavedJobs({ maxAgeMs: 0 }).catch(err => console.error('re-check failed:', err.message));
   const db = load();
   const targets = db.applications.filter(a => statuses.includes(a.status) && (a.matchScore || 0) >= minScore);
   const heldBack = db.applications.filter(a => statuses.includes(a.status) && (a.matchScore || 0) < minScore).length;
   runs.markBusy('generating');
   const runStart = costs.beginRun();
   let done = 0, failed = 0, manualQueued = 0, fixed = 0, lastError = '';
+  // Writing takes minutes: leave alone a job you closed or skipped meanwhile.
+  const stillWanted = a => statuses.includes(a.status) && db.applications.includes(a);
   for (const a of targets) {
+    if (!stillWanted(a)) continue;
     try {
       if (!a.tailored) {
         a.tailored = await llm.tailorApplication(db.profile, db.cvText || '', a);
@@ -170,6 +198,7 @@ async function generateAll({ statuses = ['discovered', 'approved'], minScore = 0
         }
       }
       a.tailoredAt = now();
+      if (!stillWanted(a)) { save(); continue; }
       a.status = sendPath(a); // 'ready' = ours to email, 'action' = theirs to send
       if (a.status === 'action') manualQueued++;
       save();
@@ -228,11 +257,19 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
   if (targets.length) runs.markBusy('sending');
   const paced = emailer.isConfigured(); // real sends → pace them; simulated → no delay
   let sent = 0, simulated = 0, failed = 0, expired = 0;
+  // Checking and pacing take a while: never email a job you closed, skipped or
+  // sent yourself meanwhile.
+  const stillToSend = a => a.status === 'ready' && db.applications.includes(a);
   for (const a of targets) {
+    if (!stillToSend(a)) continue;
     try {
       const alive = await verifyJobLive(a);
+      if (!stillToSend(a)) continue;
+      a.openCheck = { verdict: alive.verdict, reason: alive.reason, at: now() };
       if (!alive.live) {
         a.status = 'closed';
+        a.closedReason = alive.reason;
+        a.closedAt = now();
         a.notes = ((a.notes || '') + `\nExpired before applying: ${alive.reason}`).trim();
         expired++;
         save();
@@ -247,6 +284,7 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
         console.error('CV PDF failed, sending text fallback:', err.message);
       }
       if (paced && (sent + simulated) > 0) await sleep(sendJitterMs());
+      if (!stillToSend(a)) continue;
       const result = await emailer.sendEmail({
         to: a.recipientEmail,
         subject: a.tailored.email_subject,
@@ -279,11 +317,25 @@ async function sendAll({ skipInsights = false, minScore = 0 } = {}) {
 
 // Auto mode: the whole cycle with no human review — but only for strong fits.
 // Weaker matches (below the auto threshold) stay on the board for the user.
-async function runAutoCycle(target) {
+let autoCycleInFlight = null;
+function runAutoCycle(target) {
+  const db = load();
+  if (autoCycleInFlight) {
+    if (autoCycleInFlight.db === db) return autoCycleInFlight.promise;
+    return Promise.reject(new Error('An automatic run from another profile is still finishing. Try again shortly.'));
+  }
+  const promise = runAutoCycleNow(db, target).finally(() => { autoCycleInFlight = null; });
+  autoCycleInFlight = { db, promise };
+  return promise;
+}
+
+async function runAutoCycleNow(db, target) {
   const floor = autoMinScore();
   runs.startRun('auto');
   const fetch = await fetchBatch(target);
+  if (load() !== db) throw new Error('The active profile changed. Start the automatic run again.');
   const generated = await generateAll({ minScore: floor }); // weak fits stay in Discovered
+  if (load() !== db) throw new Error('The active profile changed. Start the automatic run again.');
   const sendResult = await sendAll({ skipInsights: true, minScore: floor });
   const run = sendResult.run;
   logActivity(
@@ -297,7 +349,110 @@ async function runAutoCycle(target) {
   return { fetch, generated, sendResult, run, cost: { usd: run ? run.costTotal : 0, ai: run ? run.costAI : 0, source: run ? run.costSource : 0 } };
 }
 
+// Re-check jobs already on the list that you haven't applied to (found,
+// or written and waiting for you), and move the ones whose advert has clearly
+// closed (deadline or end date passed, page gone, page says closed or
+// expired) to Closed, with the reason. Anything uncertain stays, marked
+// "couldn't confirm". Jobs checked in the last `maxAgeMs` are skipped, so a
+// search doesn't re-read pages it has just read.
+const NOT_APPLIED_YET = ['discovered', 'approved', 'ready', 'action'];
+async function recheckSavedJobs({ maxAgeMs = 12 * 3600000 } = {}) {
+  const db = load();
+  const jobs = db.applications.filter(a =>
+    NOT_APPLIED_YET.includes(a.status) && !a.appliedAt &&
+    (!maxAgeMs || !a.checkedAt || now() - a.checkedAt > maxAgeMs));
+  if (!jobs.length) return { checked: 0, closed: [], unsure: 0 };
+  const { open, dropped, unsure = [] } = await filterOpenJobs(jobs, { concurrency: 4, timeoutMs: 8000 });
+  if (load() !== db) return { checked: 0, closed: [], unsure: 0 };
+  const current = new Set(db.applications.filter(a => NOT_APPLIED_YET.includes(a.status) && !a.appliedAt));
+  const unsureWhy = new Map(unsure.map(u => [u.job, u.reason]));
+  for (const job of open) {
+    if (!current.has(job)) continue;
+    job.checkedAt = now();
+    job.openCheck = unsureWhy.has(job)
+      ? { verdict: 'unknown', reason: unsureWhy.get(job), at: now() }
+      : { verdict: 'open', at: now() };
+  }
+  const closed = [];
+  for (const { job: a, reason } of dropped) {
+    if (!current.has(a)) continue; // changed meanwhile
+    a.openCheck = { verdict: 'closed', reason, at: now() };
+    a.status = 'closed';
+    a.closedReason = reason;
+    a.closedAt = a.checkedAt = now();
+    a.notes = ((a.notes || '') + `
+Closed before you applied: ${reason}`).trim();
+    closed.push({ id: a.id, title: a.title, company: a.company, reason });
+  }
+  save();
+  if (closed.length) {
+    logActivity(`Checked ${jobs.length} saved job${jobs.length === 1 ? '' : 's'}: ${closed.length} had closed, so ${closed.length === 1 ? 'it moved' : 'they moved'} to Closed`, 'move');
+  }
+  return { checked: jobs.length, closed, unsure: unsure.length };
+}
+
+// One job, right before you act on it (opening it to apply, or writing its
+// CV): a fresh look at the advert. A clearly closed one moves to Closed.
+// Checked in the last `maxAgeMs`: the earlier answer stands.
+async function recheckOne(id, { maxAgeMs = 30 * 60000 } = {}) {
+  const db = load();
+  const a = db.applications.find(x => x.id === id);
+  if (!a || !NOT_APPLIED_YET.includes(a.status) || a.appliedAt) return a || null;
+  if (maxAgeMs && a.openCheck && a.openCheck.at && now() - a.openCheck.at < maxAgeMs) return a;
+  const v = await verifyJobLive(a, { timeoutMs: 8000 });
+  if (load() !== db) return null; // another profile is open now
+  const b = db.applications.find(x => x.id === id); // it may have changed while we looked
+  if (!b || !NOT_APPLIED_YET.includes(b.status) || b.appliedAt) return b || null;
+  b.checkedAt = now();
+  b.openCheck = { verdict: v.verdict, reason: v.reason, at: now() };
+  if (!v.live) {
+    b.status = 'closed';
+    b.closedReason = v.reason;
+    b.closedAt = now();
+    b.notes = ((b.notes || '') + `\nClosed before you applied: ${v.reason}`).trim();
+    logActivity(`${b.title} at ${b.company} has closed — ${v.reason}. Moved to Closed`, 'move');
+  }
+  save();
+  return b;
+}
+
+// Jobs found while the writer was signed out or failing only got a keyword
+// guess. Score the given ones properly now. The screen sends a few ids at a
+// time so it can show progress, and each group is saved as it finishes.
+// Nothing is removed, however low the real score is. A job the writer still
+// couldn't score keeps its guess and is counted in `failed`.
+const RESCORE_MAX = 5;
+async function rescoreJobs(ids) {
+  const db = load();
+  const wanted = new Set((ids || []).map(String));
+  const jobs = db.applications.filter(a => wanted.has(String(a.id)) &&
+    NOT_APPLIED_YET.includes(a.status) && !a.appliedAt && llm.isRoughGuess(a)).slice(0, RESCORE_MAX);
+  if (!jobs.length) return { scored: 0, failed: 0 };
+  const scores = await llm.scoreJobs(db.profile, jobs);
+  // These scores are for this CV: never put them on another profile's jobs.
+  if (load() !== db) throw new Error('The active profile changed. Start the scoring again.');
+  const preferredTitles = require('./jobs').jobPrefs().titles;
+  let scored = 0, failed = 0;
+  for (const { id } of jobs) {
+    const entry = scores[String(id)];
+    if (!entry || llm.isRoughGuess(entry)) { failed++; continue; }
+    const a = db.applications.find(x => x.id === id); // it may have been skipped meanwhile
+    if (!a) continue;
+    const { bonus, boosts } = rankBoosts(a, preferredTitles);
+    a.matchScore = Math.round(entry.score);
+    a.matchReasons = [...entry.reasons, ...boosts];
+    a.rankScore = Math.round(entry.score + bonus);
+    scored++;
+  }
+  if (scored) {
+    db.applications.sort((a, b) => (b.rankScore || b.matchScore || 0) - (a.rankScore || a.matchScore || 0));
+    save();
+  }
+  return { scored, failed };
+}
+
 module.exports = {
+  rescoreJobs, recheckSavedJobs, recheckOne,
   fetchBatch, approveAll, generateAll, sendAll, runAutoCycle,
   dailyTarget, autoMinScore, sendPath, applySendingMode
 };

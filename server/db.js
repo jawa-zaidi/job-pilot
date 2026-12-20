@@ -28,7 +28,8 @@ const WORKSPACE_DEFAULTS = {
   reports: [],            // improvement reports
   appliedSinceReport: 0,  // counter for the every-N-applications report
   runs: [],               // per-run ledger: what happened + real AI/API cost
-  currentRun: null        // the run in progress (fetch → generate → send)
+  currentRun: null,       // the run in progress (fetch → generate → send)
+  skipped: []             // jobs marked "Not interested": searches never add them again
 };
 
 let raw = null;     // { activeProfileId, profiles: {id: workspace}, settings, lastAutoSearchAt }
@@ -139,6 +140,7 @@ function load() {
     appliedSinceReport: ws.appliedSinceReport,
     runs: ws.runs,
     currentRun: ws.currentRun,
+    skipped: ws.skipped,
     settings: r.settings,
     lastAutoSearchAt: r.lastAutoSearchAt
   };
@@ -158,12 +160,21 @@ function save() {
     reports: c.reports,
     appliedSinceReport: c.appliedSinceReport,
     runs: c.runs,
-    currentRun: c.currentRun
+    currentRun: c.currentRun,
+    skipped: c.skipped
   };
   r.settings = c.settings;
   r.lastAutoSearchAt = c.lastAutoSearchAt;
   persist();
   firstRun = false;
+}
+
+// A batch can finish after its profile is no longer selected. The run object
+// is still shared with that profile's saved workspace, unless it was deleted
+// or replaced. Do not save it into the currently selected profile.
+function saveRun(run) {
+  if (load().currentRun === run) return save();
+  if (Object.values(loadRaw().profiles).some(workspace => workspace.currentRun === run)) persist();
 }
 
 // Store the uploaded CV file as-is inside the active profile's folder
@@ -300,7 +311,7 @@ function logActivity(text, type = 'info') {
 }
 
 module.exports = {
-  load, save, now, logActivity, isFirstRun, DATA_DIR, saveCvOriginal,
+  load, save, saveRun, now, logActivity, isFirstRun, DATA_DIR, saveCvOriginal,
   listProfiles, createProfile, switchProfile, deleteProfile, renameProfile,
   welcomeSettings, sendingMode, SETTINGS_DEFAULTS
 };

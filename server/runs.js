@@ -2,7 +2,7 @@
 // the user drove it step by step (manual mode) or auto mode did it unattended.
 // Every run records what happened and what it actually cost — AI tokens and
 // paid source APIs separately — so spend per ~50 applications is always visible.
-const { load, save, now, logActivity } = require('./db');
+const { load, save, saveRun, now, logActivity } = require('./db');
 const costs = require('./costs');
 
 const STALE_MS = 24 * 60 * 60 * 1000; // an unfinished run older than a day is abandoned
@@ -27,10 +27,10 @@ function markBusy(op) {
   db.currentRun.activeOp = op;
   db.currentRun.activeSince = now();
   save();
+  return db.currentRun;
 }
-function clearBusy() {
-  const db = load();
-  if (db.currentRun) { db.currentRun.activeOp = null; save(); }
+function clearBusy(run = load().currentRun) {
+  if (run) { run.activeOp = null; saveRun(run); }
 }
 
 // Start a run of the given mode, replacing any stale leftover

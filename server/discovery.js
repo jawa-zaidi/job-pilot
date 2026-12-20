@@ -4,6 +4,7 @@
 const { load, save, now, logActivity } = require('./db');
 const llm = require('./llm');
 const { searchJobs, canonicalKey, normCompany, extractRecruiterEmail } = require('./jobs');
+const { filterOpenJobs } = require('./verify');
 
 const MIN_SCORE = 40;      // discard poor fits (LLM match floor)
 const CHECK_EVERY_MS = 15 * 60 * 1000;
@@ -31,14 +32,27 @@ function rankBoosts(job, preferredTitles = []) {
   return { bonus, boosts };
 }
 
-async function discover(query, { activityLabel = 'Job search', limit = 10, maxAdd = Infinity } = {}) {
+// One search at a time. Each search reads the saved jobs to skip ones already
+// on the board, so two running at once (the auto-search that fires when the
+// server starts, plus the Find jobs button) both missed each other's new jobs
+// and added the same openings twice. Searches now queue behind each other.
+let searchQueue = Promise.resolve();
+function discover(...args) {
   const db = load();
+  const run = searchQueue.then(() => discoverNow(db, ...args));
+  searchQueue = run.catch(() => {});
+  return run;
+}
+
+async function discoverNow(db, query, { activityLabel = 'Job search', limit = 10, maxAdd = Infinity } = {}) {
+  if (load() !== db) throw new Error('The active profile changed. Start the search again.');
   if (!db.profile) throw new Error('Upload your CV first');
   // Default query priority: user's preferred title > CV-derived role > CV title
   const preferredTitle = require('./jobs').jobPrefs().titles[0];
   const q = (query || preferredTitle || db.profile.target_roles?.[0] || db.profile.title || 'software').trim();
 
   const { jobs, source, filtered, note } = await searchJobs(q, limit);
+  if (load() !== db) throw new Error('The active profile changed. Start the search again.');
 
   // A silent zero is a dead end for the user — say WHY nothing came through.
   if (!jobs.length && note) {
@@ -54,8 +68,10 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
 
   // Skip anything already on the board — same source ID or the same
   // company+title from another source (reposts and cross-board duplicates).
-  const knownKeys = new Set(db.applications.map(a => a.key || canonicalKey(a)));
-  const knownIds = new Set(db.applications.map(a => a.id));
+  // ...and anything you marked "Not interested", which never comes back.
+  const notInterested = db.skipped || [];
+  const knownKeys = new Set([...db.applications.map(a => a.key || canonicalKey(a)), ...notInterested.map(s => s.key)]);
+  const knownIds = new Set([...db.applications.map(a => a.id), ...notInterested.map(s => s.id)]);
   // Company cooldown: recently applied there → don't pile on a second one yet
   const cd = cooldownDays() * 86400000;
   const recentCompanies = new Set(
@@ -65,11 +81,21 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
   );
 
   let dupes = 0, cooled = 0;
-  const fresh = jobs.filter(j => {
+  const unseen = jobs.filter(j => {
     if (knownIds.has(j.id) || knownKeys.has(canonicalKey(j))) { dupes++; return false; }
     if (recentCompanies.has(normCompany(j.company))) { cooled++; return false; }
     return true;
   });
+
+  // Drop adverts that have clearly closed before they reach the board (or
+  // cost an AI scoring call): a stated deadline that has passed, a removed
+  // page, or a page that says it is closed. Uncertain results are kept.
+  const { open: fresh, dropped: closedJobs, unsure = [] } = unseen.length
+    ? await filterOpenJobs(unseen)
+    : { open: [], dropped: [], unsure: [] };
+  const closed = closedJobs.length;
+  // Kept, but we couldn't confirm the advert is up: the card says so.
+  const unsureWhy = new Map(unsure.map(u => [u.job.id, u.reason]));
 
   // Best apply path: a real contact address in the posting
   for (const j of fresh) {
@@ -77,6 +103,7 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
   }
 
   const scores = fresh.length ? await llm.scoreJobs(db.profile, fresh) : {};
+  if (load() !== db) throw new Error('The active profile changed. Start the search again.');
 
   // strongest first (fit + bonuses), so a maxAdd cap keeps the best ones
   const preferredTitles = require('./jobs').jobPrefs().titles;
@@ -86,9 +113,13 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
     return { job, score: s.score, reasons: s.reasons || [], bonus, boosts };
   }).sort((a, b) => (b.score + b.bonus) - (a.score + a.bonus));
 
+  // A job can be skipped while scoring is in progress.
+  const skippedIds = new Set((db.skipped || []).map(s => s.id));
+  const skippedKeys = new Set((db.skipped || []).map(s => s.key));
   let added = 0, skipped = 0;
   for (const r of ranked) {
     if (added >= maxAdd) break;
+    if (skippedIds.has(r.job.id) || skippedKeys.has(canonicalKey(r.job))) continue;
     if (r.score < MIN_SCORE) { skipped++; continue; }
     db.applications.push({
       ...r.job,
@@ -99,6 +130,10 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
       rankScore: Math.round(r.score + r.bonus),
       status: 'discovered',
       createdAt: now(),
+      checkedAt: now(), // just checked by filterOpenJobs above
+      openCheck: unsureWhy.has(r.job.id)
+        ? { verdict: 'unknown', reason: unsureWhy.get(r.job.id), at: now() }
+        : { verdict: 'open', at: now() },
       appliedAt: null,
       tailored: null,
       followups: [],
@@ -109,15 +144,16 @@ async function discover(query, { activityLabel = 'Job search', limit = 10, maxAd
   }
   db.applications.sort((a, b) => (b.rankScore || b.matchScore || 0) - (a.rankScore || a.matchScore || 0));
   save();
-  if (added || skipped || dupes || cooled) {
+  if (added || skipped || dupes || cooled || closed) {
     const extras = [
       skipped ? `${skipped} poor fits filtered` : '',
+      closed ? `${closed} closed or expired adverts left out` : '',
       dupes ? `${dupes} duplicates/reposts skipped` : '',
       cooled ? `${cooled} skipped (applied to that company recently)` : ''
     ].filter(Boolean).join(', ');
     logActivity(`${activityLabel} "${q}" via ${source}: ${added} good matches added${extras ? ` (${extras})` : ''}`, 'search');
   }
-  return { added, skipped, dupes, cooled, source, query: q, note: note || '' };
+  return { added, skipped, dupes, cooled, closed, source, query: q, note: note || '' };
 }
 
 function autoSearchConfig() {
@@ -161,4 +197,4 @@ function startAutoSearch() {
   setInterval(() => autoSearchTick().catch(err => console.error('auto-search error:', err.message)), CHECK_EVERY_MS);
 }
 
-module.exports = { discover, autoSearchTick, autoSearchConfig, startAutoSearch };
+module.exports = { discover, rankBoosts, autoSearchTick, autoSearchConfig, startAutoSearch };

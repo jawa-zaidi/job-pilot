@@ -12,7 +12,7 @@ const { load, save, now, logActivity, isFirstRun, DATA_DIR, saveCvOriginal,
         welcomeSettings, sendingMode } = require('./db');
 const llm = require('./llm');
 const email = require('./email');
-const { sourcesConfig, clearAtsCache } = require('./jobs');
+const { sourcesConfig, clearAtsCache, canonicalKey } = require('./jobs');
 const { discover, autoSearchTick, autoSearchConfig, startAutoSearch } = require('./discovery');
 const batch = require('./batch');
 const insights = require('./insights');
@@ -96,6 +96,39 @@ app.put('/api/profile', (req, res) => {
 });
 
 // ---------- Job search ----------
+
+// One job, when you open it to apply: a fresh look at the advert (at most
+// every 30 minutes). A clearly closed one moves to Closed.
+app.post('/api/applications/:id/check', async (req, res) => {
+  try {
+    const a = await batch.recheckOne(req.params.id);
+    if (!a) return res.status(404).json({ error: "We can't find that one — it may have been removed." });
+    res.json({ application: a });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// "Check which are still open": re-read every saved job you haven't applied
+// to, now, and move the closed ones to Closed.
+app.post('/api/jobs/recheck', async (req, res) => {
+  try {
+    res.json(await batch.recheckSavedJobs({ maxAgeMs: 0 }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// "Score N jobs properly": real scores for jobs that only got a keyword guess.
+app.post('/api/jobs/rescore', async (req, res) => {
+  try {
+    if (!load().profile) return res.status(400).json({ error: 'Upload your CV first' });
+    if (!llm.hasKey()) return res.status(409).json({ error: "The writer isn't connected, so we can't score these yet. Connect it in Settings, then try again." });
+    res.json(await batch.rescoreJobs(Array.isArray(req.body?.ids) ? req.body.ids : []));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.post('/api/jobs/search', async (req, res) => {
   try {
@@ -245,7 +278,11 @@ app.post('/api/insights/run', async (req, res) => {
 
 app.get('/api/applications', (req, res) => {
   const db = load();
-  res.json({ applications: db.applications, followUpDays: FOLLOW_UP_DAYS, now: now() });
+  const time = now();
+  const recentlySkipped = (db.skipped || [])
+    .filter(entry => entry.record && time < entry.at + UNDO_MS)
+    .map(({ id, at, record }) => ({ id, title: record.title, company: record.company, expiresAt: at + UNDO_MS }));
+  res.json({ applications: db.applications, recentlySkipped, followUpDays: FOLLOW_UP_DAYS, now: time });
 });
 
 app.patch('/api/applications/:id', (req, res) => {
@@ -265,6 +302,8 @@ app.patch('/api/applications/:id', (req, res) => {
     if (status === 'applied' && !a.appliedAt) a.appliedAt = now();
     logActivity(`${a.title} at ${a.company} moved to "${status}"`, 'move');
   }
+  // Reopened: why it was closed no longer applies, nor does undoing that.
+  if (a.status !== 'closed') { delete a.closedReason; delete a.closedAt; delete a.beforeExpired; }
   if (notes !== undefined) a.notes = notes;
   if (recipientEmail !== undefined) {
     a.recipientEmail = recipientEmail.trim();
@@ -334,11 +373,104 @@ app.get('/api/applications/:id/cv.pdf', async (req, res) => {
   }
 });
 
+// "Not interested" promises the job won't come back. Searches skip jobs
+// already on the board, so a deleted one used to be added again by the next
+// search. Keep a small note of it (no description, no CV) instead. The full
+// record is kept for 10 minutes only, so an accidental Skip can be undone;
+// after that only the small note stays.
+const UNDO_MS = 10 * 60 * 1000;
+function skipApplications(db, ids) {
+  const want = new Set(ids);
+  const gone = db.applications.filter(x => want.has(x.id));
+  const skipped = (db.skipped || []).map(s =>
+    s.record && now() - s.at > UNDO_MS ? { id: s.id, key: s.key, at: s.at } : s);
+  for (const g of gone) skipped.unshift({ id: g.id, key: g.key || canonicalKey(g), at: now(), record: g });
+  db.skipped = skipped.slice(0, 5000);
+  db.applications = db.applications.filter(x => !want.has(x.id));
+  return gone.length;
+}
+function restoreApplications(db, ids) {
+  let n = 0;
+  const cutoff = now() - UNDO_MS;
+  for (const id of ids) {
+    const i = (db.skipped || []).findIndex(s => s.id === id && s.record && s.at > cutoff);
+    if (i === -1) continue;
+    const [entry] = db.skipped.splice(i, 1);
+    if (!db.applications.some(a => a.id === entry.record.id)) db.applications.push(entry.record);
+    n++;
+  }
+  return n;
+}
+
 app.delete('/api/applications/:id', (req, res) => {
   const db = load();
-  db.applications = db.applications.filter(x => x.id !== req.params.id);
+  if (req.query.fromRow === 'true') {
+    const job = db.applications.find(a => a.id === req.params.id);
+    if (!job || job.appliedAt || !['discovered', 'approved'].includes(job.status)) {
+      return res.status(409).json({ error: 'This job changed since the list was loaded. Open it to see your options.' });
+    }
+  }
+  skipApplications(db, [req.params.id]);
   save();
   res.json({ ok: true });
+});
+
+// "Expired": you saw on the job site that the advert is closed (LinkedIn,
+// Naukri and others need a login, so our own check can't always tell). The job
+// moves to Closed and stays on the board, so a repost never comes back. What it
+// was before is kept on the job, so Undo can put it back exactly.
+const MARKED_EXPIRED = 'advert closed (marked by you)';
+app.post('/api/applications/:id/expired', (req, res) => {
+  const db = load();
+  const a = db.applications.find(x => x.id === req.params.id);
+  if (!a) return res.status(404).json({ error: "We can't find that one — it may have been removed." });
+  if (['closed', 'rejected'].includes(a.status)) return res.json({ application: a });
+  a.beforeExpired = { status: a.status, closedReason: a.closedReason || null, closedAt: a.closedAt || null };
+  a.status = 'closed';
+  a.closedReason = MARKED_EXPIRED;
+  a.closedAt = now();
+  logActivity(`You marked ${a.title} at ${a.company} as expired — moved to Closed`, 'move');
+  save();
+  res.json({ application: a });
+});
+app.post('/api/applications/:id/expired/undo', (req, res) => {
+  const db = load();
+  const a = db.applications.find(x => x.id === req.params.id);
+  if (!a || !a.beforeExpired) return res.status(404).json({ error: "That one can't be brought back any more." });
+  const b = a.beforeExpired;
+  a.status = b.status;
+  if (b.closedReason) a.closedReason = b.closedReason; else delete a.closedReason;
+  if (b.closedAt) a.closedAt = b.closedAt; else delete a.closedAt;
+  delete a.beforeExpired;
+  save();
+  res.json({ application: a });
+});
+
+// Recheck eligibility in case a job changed since the list was rendered.
+app.post('/api/applications/skip', (req, res) => {
+  const db = load();
+  const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(String);
+  const allowed = new Set(db.applications.filter(a =>
+    ['discovered', 'approved'].includes(a.status) && !a.appliedAt && !a.tailored && !llm.isRoughGuess(a) && (a.matchScore || 0) < 55
+  ).map(a => a.id));
+  const n = skipApplications(db, ids.filter(id => allowed.has(id)));
+  if (n) logActivity(`Skipped ${n} job${n === 1 ? '' : 's'} you weren't interested in`, 'move');
+  save();
+  res.json({ ok: true, skipped: n });
+});
+
+// Undo a "Not interested" from the last 10 minutes: put the job back as it was.
+app.post('/api/applications/:id/restore', (req, res) => {
+  const db = load();
+  if (!restoreApplications(db, [req.params.id])) return res.status(404).json({ error: "That one can't be brought back any more." });
+  save();
+  res.json({ ok: true });
+});
+app.post('/api/applications/restore', (req, res) => {
+  const db = load();
+  const n = restoreApplications(db, (Array.isArray(req.body?.ids) ? req.body.ids : []).map(String));
+  save();
+  res.json({ ok: true, restored: n });
 });
 
 app.post('/api/applications/:id/tailor', async (req, res) => {
@@ -349,6 +481,13 @@ app.post('/api/applications/:id/tailor', async (req, res) => {
     if (!db.profile) return res.status(400).json({ error: "We need your CV first — it's what every application is written from." });
 
     const feedback = String(req.body?.feedback || '').trim();
+    // Never write a CV for an advert that has closed since it was found.
+    if (!feedback) {
+      const now1 = await batch.recheckOne(a.id);
+      if (now1 && now1.status === 'closed') {
+        return res.status(409).json({ error: `We didn't write it — ${now1.closedReason || 'the advert has closed'}. It's under Closed now.`, application: now1 });
+      }
+    }
     a.tailored = await llm.tailorApplication(db.profile, db.cvText || '', a, feedback);
     // same honesty gate as the batch: no invented claims go out
     if (db.settings?.factCheck !== false && llm.hasKey()) {
@@ -395,8 +534,11 @@ app.post('/api/applications/:id/apply', async (req, res) => {
 
     // don't email about a posting that died since discovery
     const alive = await require('./verify').verifyJobLive(a);
+    a.openCheck = { verdict: alive.verdict, reason: alive.reason, at: now() };
     if (!alive.live) {
       a.status = 'closed';
+      a.closedReason = alive.reason;
+      a.closedAt = now();
       a.notes = ((a.notes || '') + `\nExpired before applying: ${alive.reason}`).trim();
       save();
       logActivity(`Skipped ${a.title} at ${a.company} — ${alive.reason}`, 'move');
@@ -508,8 +650,13 @@ app.get('/api/settings', (req, res) => {
       linkedin: sourcesConfig().linkedin,
       naukri: sourcesConfig().naukri,
       ats: sourcesConfig().ats,
-      adzuna: sourcesConfig().adzuna
+      adzuna: sourcesConfig().adzuna,
+      jsearch: sourcesConfig().jsearch
     },
+    jsearchKeySet: !!s.jsearchKey,
+    jsearchCountry: s.jsearchCountry || 'in',
+    jsearchDailyLimit: s.jsearchDailyLimit ?? 6,
+    jsearchUsedToday: require('./sources/jsearch').usage().used,
     apifyTokenSet: !!(s.apifyToken),
     apifyTokenMasked: s.apifyToken ? s.apifyToken.slice(0, 10) + '…' : '',
     atsCompanies: s.atsCompanies || '',
@@ -549,6 +696,11 @@ app.post('/api/settings', (req, res) => {
   if (req.body.adzunaAppId !== undefined) db.settings.adzunaAppId = String(req.body.adzunaAppId).trim();
   if (req.body.adzunaAppKey !== undefined && String(req.body.adzunaAppKey).trim()) db.settings.adzunaAppKey = String(req.body.adzunaAppKey).trim();
   if (req.body.adzunaCountry !== undefined) db.settings.adzunaCountry = String(req.body.adzunaCountry).trim().toLowerCase() || 'in';
+  if (req.body.jsearchKey !== undefined && String(req.body.jsearchKey).trim()) db.settings.jsearchKey = String(req.body.jsearchKey).trim();
+  if (req.body.jsearchCountry !== undefined) db.settings.jsearchCountry = String(req.body.jsearchCountry).trim().toLowerCase() || 'in';
+  if (req.body.jsearchDailyLimit !== undefined && String(req.body.jsearchDailyLimit).trim() !== '') {
+    db.settings.jsearchDailyLimit = Math.min(200, Math.max(0, Math.round(Number(req.body.jsearchDailyLimit)) || 0));
+  }
   if (req.body.autoMinScore !== undefined) db.settings.autoMinScore = Math.min(95, Math.max(0, Number(req.body.autoMinScore) || 70));
   if (req.body.factCheck !== undefined) db.settings.factCheck = !!req.body.factCheck;
   if (req.body.companyCooldownDays !== undefined) db.settings.companyCooldownDays = Math.max(0, Number(req.body.companyCooldownDays) || 0);
@@ -740,6 +892,7 @@ app.get('/api/health', (req, res) => {
 app.post('/api/demo/reset', (req, res) => {
   const db = load();
   db.profile = null; db.cvText = null; db.applications = [];
+  db.skipped = [];
   db.activity = []; db.reports = []; db.appliedSinceReport = 0;
   db.runs = []; db.currentRun = null;
   db.lastAutoSearchAt = null;
