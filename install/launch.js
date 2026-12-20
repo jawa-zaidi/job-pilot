@@ -18,6 +18,7 @@ const os = require('os');
 const net = require('net');
 const http = require('http');
 const path = require('path');
+const { createRequire } = require('module');
 const { spawn, spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -28,7 +29,7 @@ const IS_WIN = process.platform === 'win32';
 // dependencies already in place, so there is nothing to fetch and no npm to
 // fetch it with. A `git clone` has neither, and takes the original path.
 const BUNDLED = fs.existsSync(path.join(ROOT, 'runtime'))
-  && fs.existsSync(path.join(ROOT, 'node_modules'));
+  && !missingDependency();
 
 // Anything we start should find the same Node we are running on, not whatever
 // else happens to be installed.
@@ -229,13 +230,40 @@ function tryGitUpdate() {
   else say('  (Couldn\'t check for updates — carrying on with the version you have.)');
 }
 
-function needsInstall() {
+// The first package from package.json that is not actually installed, or
+// null. A node_modules folder can exist and still be empty or half there (a
+// clean-up tool emptied it, an install was interrupted), and then the server
+// crashed on "Cannot find module 'express'" because the folder's mere
+// presence looked like a finished install.
+function missingDependency(root = ROOT) {
+  const manifest = path.join(root, 'package.json');
+  let pkg;
+  try {
+    pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  } catch {
+    return null; // no readable package.json: nothing we can check
+  }
+  const localRequire = createRequire(manifest);
+  return Object.keys(pkg.dependencies || {}).find(name => {
+    const dir = path.join(root, 'node_modules', name);
+    try {
+      if (!fs.existsSync(path.join(dir, 'package.json'))) return true;
+      const entry = fs.realpathSync(localRequire.resolve(name));
+      const relative = path.relative(fs.realpathSync(dir), entry);
+      return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+    } catch {
+      return true;
+    }
+  }) || null;
+}
+
+function needsInstall(missing) {
   // Everything arrived in the download, already installed. Nothing to check,
   // nothing to fetch, and the first run is instant even with no internet.
   if (BUNDLED) return false;
 
   const modules = path.join(ROOT, 'node_modules');
-  if (!fs.existsSync(modules)) return true;
+  if (!fs.existsSync(modules) || missing) return true;
 
   // npm writes node_modules/.package-lock.json after a successful install, so
   // it is the honest record of "what is on disk right now".
@@ -255,9 +283,10 @@ function needsInstall() {
 }
 
 function installDependencies() {
-  if (!needsInstall()) return false;
-
-  const firstTime = !fs.existsSync(path.join(ROOT, 'node_modules'));
+  // Missing packages, not just a missing folder: an emptied node_modules is a
+  // first-time install too.
+  const firstTime = !!missingDependency();
+  if (!needsInstall(firstTime)) return false;
 
   // A downloaded copy is meant to arrive complete. If its node_modules folder
   // has gone missing, npm is not the answer — the download does not include
@@ -277,11 +306,17 @@ function installDependencies() {
     : '  📦 Updating a few things…');
   notify(firstTime ? 'Setting up for the first time — about a minute.' : 'Updating…');
 
-  const result = spawnSync(
+  const npm = command => spawnSync(
     IS_WIN ? 'npm.cmd' : 'npm',
-    ['install', '--no-audit', '--no-fund', '--loglevel=error'],
+    [command, '--no-audit', '--no-fund', '--loglevel=error'],
     { cwd: ROOT, stdio: 'inherit', shell: IS_WIN },
   );
+  // npm install can trust existing manifests and leave missing entry files
+  // untouched. Rebuild an incomplete tree from the lockfile when available.
+  const rebuild = firstTime && fs.existsSync(path.join(ROOT, 'node_modules')) &&
+    fs.existsSync(path.join(ROOT, 'package-lock.json'));
+  let result = npm(rebuild ? 'ci' : 'install');
+  if (rebuild && !result.error && result.status !== 0) result = npm('install');
 
   if (result.error && result.error.code === 'ENOENT') {
     say('');
@@ -504,10 +539,14 @@ async function main() {
   notify('JobPilot is ready. Quit it from the Dock when you are done.');
 }
 
-main().catch((err) => {
-  say('');
-  say(`  ❌ Unexpected problem: ${err && err.message ? err.message : err}`);
-  say('     Try double-clicking JobPilot again.');
-  say('');
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    say('');
+    say(`  ❌ Unexpected problem: ${err && err.message ? err.message : err}`);
+    say('     Try double-clicking JobPilot again.');
+    say('');
+    process.exit(1);
+  });
+}
+
+module.exports = { missingDependency };
